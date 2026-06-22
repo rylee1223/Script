@@ -1,0 +1,616 @@
+--[[
+    Auto Cook Frozen Fish - LocalScript  (v10)
+
+    Improvements in v10:
+      • Natural Walking: Replaces teleporting/lerping with Humanoid.WalkToPoint. 
+        The character physically walks to the target with full animations.
+      • No Speed Modification: WalkSpeed is never altered. The character moves at its natural pace.
+      • No Anchoring/Physics Freezing: Removed CFrame modifications, anchoring, and velocity zeroing.
+      • Continuous Enforcement: WalkToPoint updates on Heartbeat so you automatically walk back 
+        to the stove if you try to move away or get knocked back.
+      • Smart Positioning & Bulletproof Prompt firing retained from v9.
+]]
+
+---------------------------------------------------------------------------
+-- SERVICES
+---------------------------------------------------------------------------
+local Players          = game:GetService("Players")
+local RunService       = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local VirtualUser      = game:GetService("VirtualUser")
+
+---------------------------------------------------------------------------
+-- PLAYER REFERENCES
+---------------------------------------------------------------------------
+local player    = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+---------------------------------------------------------------------------
+-- CONFIGURATION
+---------------------------------------------------------------------------
+local PROMPT_PATH       = {"World Building", "Prompts", "CookFrozenFish", "Cook"}
+local TARGET_FIRE_RATE  = 10     -- Prompt activations per second
+local ANTI_AFK_INTERVAL = 60     -- Seconds between anti-AFK actions
+local INITIAL_START_DELAY = 10   -- Seconds to wait before auto-starting on load
+local TOGGLE_HOTKEY     = Enum.KeyCode.K -- Key to toggle the script on/off
+
+---------------------------------------------------------------------------
+-- STATE
+---------------------------------------------------------------------------
+local isRunning           = false
+local heartbeatConnection = nil
+local noclipConnection    = nil
+local cachedPrompt        = nil
+local origPromptProps     = {}
+local activationCount     = 0
+local currentRate         = 0
+local rateWindowStart     = 0
+local rateWindowCount     = 0
+local noclipParts         = {}
+
+-- GUI references
+local screenGui, mainFrame, statusLbl, counterLbl, rateLbl, toggleBtn, minimizeBtn, contentFrame
+
+---------------------------------------------------------------------------
+-- HELPER: Update status label
+---------------------------------------------------------------------------
+local function setStatus(text, r, g, b)
+    if statusLbl and statusLbl:IsDescendantOf(game) then
+        statusLbl.Text       = "Status: " .. text
+        statusLbl.TextColor3 = Color3.fromRGB(r, g, b)
+    end
+end
+
+---------------------------------------------------------------------------
+-- HELPER: Update GUI elements based on state
+---------------------------------------------------------------------------
+local function updateGui()
+    if not toggleBtn or not toggleBtn:IsDescendantOf(game) then return end
+    
+    if isRunning then
+        toggleBtn.Text = "■  Stop"
+        toggleBtn.BackgroundColor3 = Color3.fromRGB(180, 45, 45)
+    else
+        toggleBtn.Text = "▶  Start"
+        toggleBtn.BackgroundColor3 = Color3.fromRGB(45, 150, 45)
+    end
+    
+    counterLbl.Text = "Activations: " .. tostring(activationCount)
+    rateLbl.Text    = string.format("Rate: %.1f/s  •  Anti-AFK: ON", isRunning and currentRate or 0)
+end
+
+---------------------------------------------------------------------------
+-- HELPER: Locate and cache the ProximityPrompt
+---------------------------------------------------------------------------
+local function getPrompt()
+    if cachedPrompt
+        and cachedPrompt:IsA("ProximityPrompt")
+        and cachedPrompt.Parent
+        and cachedPrompt:IsDescendantOf(workspace) then
+        return cachedPrompt
+    end
+
+    cachedPrompt = nil
+
+    local current = workspace
+    for _, segment in ipairs(PROMPT_PATH) do
+        local child = current:FindFirstChild(segment)
+        if not child then
+            child = current:WaitForChild(segment, 5) -- Safe 5-second timeout
+        end
+        if not child then
+            warn("[AutoCookFrozen] Path segment not found: " .. tostring(segment))
+            return nil
+        end
+        current = child
+    end
+
+    if not current:IsA("ProximityPrompt") then
+        warn("[AutoCookFrozen] Expected ProximityPrompt, got: " .. current.ClassName)
+        return nil
+    end
+
+    cachedPrompt = current
+    return current
+end
+
+---------------------------------------------------------------------------
+-- HELPER: Get world position of a ProximityPrompt
+---------------------------------------------------------------------------
+local function getPromptPosition(prompt)
+    local parent = prompt.Parent
+    if not parent then return nil end
+
+    if parent:IsA("BasePart") then
+        return parent.Position
+    elseif parent:IsA("Attachment") then
+        return parent.WorldPosition
+    elseif parent:IsA("Model") then
+        if parent.PrimaryPart then return parent.PrimaryPart.Position end
+        local part = parent:FindFirstChildWhichIsA("BasePart", true)
+        return part and part.Position or nil
+    end
+
+    local part = parent:FindFirstChildWhichIsA("BasePart", true)
+    return part and part.Position or nil
+end
+
+---------------------------------------------------------------------------
+-- HELPER: Cache character parts for efficient noclip
+---------------------------------------------------------------------------
+local function cacheCharacterParts(character)
+    noclipParts = {}
+    for _, part in ipairs(character:GetDescendants()) do
+        if part:IsA("BasePart") then
+            table.insert(noclipParts, part)
+        end
+    end
+    
+    local descAddedConn
+    descAddedConn = character.DescendantAdded:Connect(function(desc)
+        if not isRunning then descAddedConn:Disconnect(); return end
+        if desc:IsA("BasePart") then
+            table.insert(noclipParts, desc)
+        end
+    end)
+end
+
+---------------------------------------------------------------------------
+-- ANTI-AFK (Runs independently)
+---------------------------------------------------------------------------
+task.spawn(function()
+    while task.wait(ANTI_AFK_INTERVAL) do
+        pcall(function()
+            VirtualUser:CaptureController()
+            VirtualUser:ClickButton2(Vector2.new())
+        end)
+    end
+end)
+
+---------------------------------------------------------------------------
+-- STOP AUTO-ACTIVATION
+---------------------------------------------------------------------------
+local function stopAutoActivate()
+    if not isRunning then return end
+    isRunning = false
+
+    if heartbeatConnection then
+        heartbeatConnection:Disconnect()
+        heartbeatConnection = nil
+    end
+    
+    if noclipConnection then
+        noclipConnection:Disconnect()
+        noclipConnection = nil
+    end
+
+    local character = player.Character
+    if character then
+        local humanoid = character:FindFirstChildOfClass("Humanoid")
+        if humanoid then
+            -- Stop the forced walking
+            humanoid.WalkToPoint = character:FindFirstChild("HumanoidRootPart") and character.HumanoidRootPart.Position or humanoid.WalkToPoint
+        end
+        local rootPart = character:FindFirstChild("HumanoidRootPart")
+        if rootPart then
+            -- Restore collisions
+            for _, part in ipairs(character:GetDescendants()) do
+                if part:IsA("BasePart") then
+                    part.CanCollide = true
+                end
+            end
+        end
+    end
+
+    -- Restore prompt properties
+    if cachedPrompt and cachedPrompt.Parent then
+        pcall(function()
+            cachedPrompt.HoldDuration = origPromptProps.HoldDuration or 0.5
+            cachedPrompt.RequiresLineOfSight = origPromptProps.RequiresLineOfSight or true
+            cachedPrompt.MaxActivationDistance = origPromptProps.MaxActivationDistance or 10
+        end)
+    end
+
+    setStatus("Stopped", 255, 180, 80)
+    updateGui()
+end
+
+---------------------------------------------------------------------------
+-- START AUTO-ACTIVATION
+---------------------------------------------------------------------------
+local function startAutoActivate(prompt)
+    if isRunning then return end
+
+    local character = player.Character
+    if not character then return end
+    
+    local rootPart = character:FindFirstChild("HumanoidRootPart")
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    if not rootPart or not humanoid then return end
+
+    local promptPos = getPromptPosition(prompt)
+    if not promptPos then
+        warn("[AutoCookFrozen] Cannot determine prompt position.")
+        setStatus("Position error!", 255, 80, 80)
+        return
+    end
+
+    -- Smart Floor Alignment
+    local raycastParams = RaycastParams.new()
+    local ignoreList = {character}
+    local promptAncestor = prompt.Parent:FindFirstAncestorWhichIsA("Model")
+    if promptAncestor then table.insert(ignoreList, promptAncestor) end
+    raycastParams.FilterDescendantsInstances = ignoreList
+    raycastParams.FilterType = Enum.RaycastFilterType.Exclude
+
+    local origin = promptPos + Vector3.new(0, 5, 0)
+    local direction = Vector3.new(0, -10, 0)
+    local result = workspace:Raycast(origin, direction, raycastParams)
+    
+    -- Default to the exact X/Z of the prompt, and Y of the floor if hit
+    local targetY = promptPos.Y 
+    if result then
+        local distToHit = promptPos.Y - result.Position.Y
+        if distToHit <= 3 then -- Floor is close, snap to it
+            targetY = result.Position.Y
+        end
+    end
+
+    local targetPos = Vector3.new(promptPos.X, targetY, promptPos.Z)
+
+    isRunning       = true
+    activationCount = 0
+    rateWindowStart = tick()
+    rateWindowCount = 0
+    currentRate     = 0
+
+    setStatus("Running ✔", 80, 255, 80)
+    updateGui()
+
+    -- Save original prompt properties
+    pcall(function()
+        origPromptProps = {
+            HoldDuration = prompt.HoldDuration,
+            RequiresLineOfSight = prompt.RequiresLineOfSight,
+            MaxActivationDistance = prompt.MaxActivationDistance
+        }
+    end)
+
+    cacheCharacterParts(character)
+
+    -- NOCLIP LOOP
+    noclipConnection = RunService.Stepped:Connect(function()
+        if not isRunning then return end
+        for _, part in ipairs(noclipParts) do
+            if part.CanCollide then
+                part.CanCollide = false
+            end
+        end
+    end)
+
+    local lastFireTime = 0
+    local fireInterval = 1 / TARGET_FIRE_RATE
+
+    -- WALKING & FIRING LOOP
+    heartbeatConnection = RunService.Heartbeat:Connect(function(dt)
+        if not isRunning then return end
+
+        local currentChar = player.Character
+        if not currentChar then return end
+        local currentRoot = currentChar:FindFirstChild("HumanoidRootPart")
+        local currentHum = currentChar:FindFirstChildOfClass("Humanoid")
+        if not currentRoot or not currentHum then return end
+        
+        -- Force prompt properties in case game tries to reset them
+        if prompt and prompt.Parent then
+            if prompt.HoldDuration ~= 0 then prompt.HoldDuration = 0 end
+            if prompt.RequiresLineOfSight then prompt.RequiresLineOfSight = false end
+            if prompt.MaxActivationDistance ~= math.huge then prompt.MaxActivationDistance = math.huge end
+        end
+
+        -- Force character to continuously walk to the target position
+        currentHum.WalkToPoint = targetPos
+        currentHum.WalkToPart = nil
+
+        -- Firing logic (only fire when within reasonable distance of the prompt)
+        local dist = (currentRoot.Position - promptPos).Magnitude
+        local isClose = dist <= (origPromptProps.MaxActivationDistance or 10) + 5
+        
+        local now = tick()
+        if isClose and (now - lastFireTime >= fireInterval) then
+            lastFireTime = now
+            pcall(function()
+                prompt:InputHoldBegin()
+                prompt:InputHoldEnd()
+            end)
+            activationCount = activationCount + 1
+            rateWindowCount = rateWindowCount + 1
+        end
+
+        -- Recompute rate every second
+        local elapsed = now - rateWindowStart
+        if elapsed >= 1 then
+            currentRate     = rateWindowCount / elapsed
+            rateWindowStart = now
+            rateWindowCount = 0
+        end
+    end)
+end
+
+---------------------------------------------------------------------------
+-- GUI CREATION
+---------------------------------------------------------------------------
+local function createGUI()
+    local existing = playerGui:FindFirstChild("AutoCookFrozenFishGUI")
+    if existing then existing:Destroy() end
+
+    screenGui = Instance.new("ScreenGui")
+    screenGui.Name           = "AutoCookFrozenFishGUI"
+    screenGui.ResetOnSpawn   = false
+    screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    screenGui.IgnoreGuiInset = true
+    screenGui.DisplayOrder   = 100
+    screenGui.Parent         = playerGui
+
+    mainFrame = Instance.new("Frame")
+    mainFrame.Name                   = "MainFrame"
+    mainFrame.Size                   = UDim2.new(0, 260, 0, 160)
+    mainFrame.Position               = UDim2.new(0.02, 0, 0.35, 0)
+    mainFrame.BackgroundColor3       = Color3.fromRGB(25, 25, 25)
+    mainFrame.BackgroundTransparency = 0.05
+    mainFrame.BorderSizePixel        = 0
+    mainFrame.Parent                 = screenGui
+    Instance.new("UICorner", mainFrame).CornerRadius = UDim.new(0, 8)
+
+    local stroke = Instance.new("UIStroke", mainFrame)
+    stroke.Color     = Color3.fromRGB(60, 60, 60)
+    stroke.Thickness = 1
+
+    -- Title Bar
+    local titleBar = Instance.new("Frame")
+    titleBar.Name                   = "TitleBar"
+    titleBar.Size                   = UDim2.new(1, 0, 0, 28)
+    titleBar.BackgroundColor3       = Color3.fromRGB(15, 15, 15)
+    titleBar.BackgroundTransparency = 0.2
+    titleBar.BorderSizePixel        = 0
+    titleBar.Parent                 = mainFrame
+    Instance.new("UICorner", titleBar).CornerRadius = UDim.new(0, 8)
+
+    local titleLabel = Instance.new("TextLabel")
+    titleLabel.Size                   = UDim2.new(1, -40, 1, 0)
+    titleLabel.Position               = UDim2.new(0, 10, 0, 0)
+    titleLabel.BackgroundTransparency = 1
+    titleLabel.Text                   = "❄️🐟 Auto Cook Frozen Fish"
+    titleLabel.TextColor3             = Color3.fromRGB(230, 230, 230)
+    titleLabel.TextSize               = 12
+    titleLabel.Font                   = Enum.Font.GothamBold
+    titleLabel.TextXAlignment         = Enum.TextXAlignment.Left
+    titleLabel.Parent                 = titleBar
+
+    -- Minimize Button
+    minimizeBtn = Instance.new("TextButton")
+    minimizeBtn.Name             = "MinimizeBtn"
+    minimizeBtn.Size             = UDim2.new(0, 24, 0, 24)
+    minimizeBtn.Position         = UDim2.new(1, -28, 0, 2)
+    minimizeBtn.BackgroundTransparency = 1
+    minimizeBtn.TextColor3       = Color3.fromRGB(180, 180, 180)
+    minimizeBtn.Text             = "—"
+    minimizeBtn.TextSize         = 16
+    minimizeBtn.Font             = Enum.Font.GothamBold
+    minimizeBtn.BorderSizePixel  = 0
+    minimizeBtn.Parent           = titleBar
+
+    local isMinimized = false
+    minimizeBtn.MouseButton1Click:Connect(function()
+        isMinimized = not isMinimized
+        contentFrame.Visible = not isMinimized
+        minimizeBtn.Text = isMinimized and "+" or "—"
+        mainFrame.Size = isMinimized and UDim2.new(0, 260, 0, 28) or UDim2.new(0, 260, 0, 160)
+    end)
+
+    -- Content Frame (Everything below Title)
+    contentFrame = Instance.new("Frame")
+    contentFrame.Name                 = "ContentFrame"
+    contentFrame.Size                 = UDim2.new(1, 0, 1, -28)
+    contentFrame.Position             = UDim2.new(0, 0, 0, 28)
+    contentFrame.BackgroundTransparency = 1
+    contentFrame.Parent               = mainFrame
+
+    -- Toggle Button
+    toggleBtn = Instance.new("TextButton")
+    toggleBtn.Name             = "ToggleBtn"
+    toggleBtn.Size             = UDim2.new(1, -20, 0, 32)
+    toggleBtn.Position         = UDim2.new(0, 10, 0, 8)
+    toggleBtn.BackgroundColor3 = Color3.fromRGB(45, 150, 45)
+    toggleBtn.TextColor3       = Color3.fromRGB(255, 255, 255)
+    toggleBtn.Text             = "▶  Start"
+    toggleBtn.TextSize         = 13
+    toggleBtn.Font             = Enum.Font.GothamBold
+    toggleBtn.BorderSizePixel  = 0
+    toggleBtn.AutoButtonColor  = true
+    toggleBtn.Parent           = contentFrame
+    Instance.new("UICorner", toggleBtn).CornerRadius = UDim.new(0, 6)
+
+    -- Info labels
+    local function makeLabel(yOffset, defaultText)
+        local lbl = Instance.new("TextLabel")
+        lbl.Size                   = UDim2.new(1, -20, 0, 16)
+        lbl.Position               = UDim2.new(0, 10, 0, yOffset)
+        lbl.BackgroundTransparency = 1
+        lbl.Text                   = defaultText
+        lbl.TextColor3             = Color3.fromRGB(170, 170, 170)
+        lbl.TextSize               = 11
+        lbl.Font                   = Enum.Font.Gotham
+        lbl.TextXAlignment         = Enum.TextXAlignment.Left
+        lbl.Parent                 = contentFrame
+        return lbl
+    end
+
+    statusLbl = makeLabel(46, "Status: Idle")
+    statusLbl.TextSize   = 12
+    statusLbl.Font       = Enum.Font.GothamMedium
+    statusLbl.TextColor3 = Color3.fromRGB(255, 255, 100)
+
+    counterLbl = makeLabel(66, "Activations: 0")
+    rateLbl = makeLabel(84, "Rate: 0.0/s  •  Anti-AFK: ON")
+    
+    -- Hotkey Info
+    local hotkeyLbl = makeLabel(106, "[K] Toggle  •  [—] Minimize")
+    hotkeyLbl.TextColor3 = Color3.fromRGB(100, 100, 100)
+    hotkeyLbl.TextSize = 10
+
+    -- Version tag
+    local verLbl = Instance.new("TextLabel")
+    verLbl.Size                   = UDim2.new(0, 40, 0, 14)
+    verLbl.Position               = UDim2.new(1, -46, 1, -14)
+    verLbl.BackgroundTransparency = 1
+    verLbl.Text                   = "v10"
+    verLbl.TextColor3             = Color3.fromRGB(50, 50, 50)
+    verLbl.TextSize               = 10
+    verLbl.Font                   = Enum.Font.Gotham
+    verLbl.TextXAlignment         = Enum.TextXAlignment.Right
+    verLbl.Parent                 = contentFrame
+
+    -- Drag functionality
+    local dragging, dragStart, startPos = false, nil, nil
+    titleBar.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging  = true
+            dragStart = input.Position
+            startPos  = mainFrame.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                end
+            end)
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(input)
+        if not dragging then return end
+        if input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch then
+            local delta = input.Position - dragStart
+            mainFrame.Position = UDim2.new(
+                startPos.X.Scale, startPos.X.Offset + delta.X,
+                startPos.Y.Scale, startPos.Y.Offset + delta.Y
+            )
+        end
+    end)
+
+    return screenGui
+end
+
+---------------------------------------------------------------------------
+-- TOGGLE LOGIC HANDLER
+---------------------------------------------------------------------------
+local function toggleAutoActivate()
+    if isRunning then
+        stopAutoActivate()
+    else
+        setStatus("Finding prompt…", 255, 255, 100)
+        task.spawn(function()
+            local prompt = getPrompt()
+            if not prompt then
+                setStatus("Prompt not found!", 255, 80, 80)
+                return
+            end
+            startAutoActivate(prompt)
+        end)
+    end
+end
+
+---------------------------------------------------------------------------
+-- BUILD GUI & CONNECT EVENTS
+---------------------------------------------------------------------------
+createGUI()
+
+toggleBtn.MouseButton1Click:Connect(toggleAutoActivate)
+
+-- Hotkey
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if gameProcessed then return end
+    if input.KeyCode == TOGGLE_HOTKEY then
+        toggleAutoActivate()
+    end
+end)
+
+---------------------------------------------------------------------------
+-- LABEL UPDATER (5 Hz)
+---------------------------------------------------------------------------
+task.spawn(function()
+    while screenGui and screenGui.Parent do
+        if isRunning then
+            counterLbl.Text = "Activations: " .. tostring(activationCount)
+            rateLbl.Text    = string.format("Rate: %.1f/s  •  Anti-AFK: ON", currentRate)
+        end
+        task.wait(0.2)
+    end
+end)
+
+---------------------------------------------------------------------------
+-- AUTO-START ON LOAD
+---------------------------------------------------------------------------
+local function autoStart()
+    setStatus("Waiting " .. INITIAL_START_DELAY .. "s…", 255, 255, 100)
+    
+    task.spawn(function()
+        task.wait(INITIAL_START_DELAY)
+        
+        if not screenGui or not screenGui.Parent then return end
+        if isRunning then return end
+        
+        setStatus("Finding prompt…", 255, 255, 100)
+        local prompt = getPrompt()
+        if not prompt then
+            setStatus("Prompt not found!", 255, 80, 80)
+            return
+        end
+        startAutoActivate(prompt)
+    end)
+end
+
+task.spawn(function()
+    if not player.Character then
+        player.CharacterAdded:Wait()
+    end
+    autoStart()
+end)
+
+---------------------------------------------------------------------------
+-- RESPAWN HANDLING
+---------------------------------------------------------------------------
+player.CharacterRemoving:Connect(function()
+    stopAutoActivate()
+    setStatus("Respawning…", 200, 200, 200)
+    rateLbl.Text = "Rate: 0.0/s  •  Anti-AFK: ON"
+    if toggleBtn and toggleBtn:IsDescendantOf(game) then
+        toggleBtn.Text = "▶  Start"
+        toggleBtn.BackgroundColor3 = Color3.fromRGB(45, 150, 45)
+    end
+end)
+
+player.CharacterAdded:Connect(function()
+    task.wait(2)
+    if isRunning then return end
+    setStatus("Finding prompt…", 255, 255, 100)
+    task.spawn(function()
+        local prompt = getPrompt()
+        if not prompt then
+            setStatus("Prompt not found!", 255, 80, 80)
+            return
+        end
+        startAutoActivate(prompt)
+    end)
+end)
+
+---------------------------------------------------------------------------
+-- CLEANUP
+---------------------------------------------------------------------------
+screenGui.AncestryChanged:Connect(function()
+    if not screenGui:IsDescendantOf(game) then
+        stopAutoActivate()
+    end
+end)
+
+print("[AutoCookFrozen] v10 loaded — Natural Walking | Unmodified Speed | Hotkey [K]")
